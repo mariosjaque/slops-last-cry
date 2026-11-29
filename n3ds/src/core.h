@@ -35,14 +35,20 @@ void plat_audio_lock(void);
 void plat_audio_unlock(void);
 void plat_ime(int on, const char *initial);
 int plat_accel(float out[3]);                         /* m/s^2; returns 0 when there is none */
+void plat_mem(double out[2]);                         /* free main heap and free graphics (linear) memory, bytes */
 void plat_quit(void);
 void plat_screenshot(const char *path);
 
 extern const char *APP_DIR, *DATA_DIR;
 
 /* ---- provided by the core ---- */
-int core_init(const char **scripts, int n, int is_console);
-void core_frame(double dt, float lx, float ly, float rx, float ry);
+/* is_console: running on a 3DS; low: Old 3DS mode (slower CPU, less memory); new3ds: the hardware
+ * is a New 3DS (so the Old 3DS mode can be forced for testing) */
+int core_init(const char **scripts, int n, int is_console, int low, int new3ds);
+/* Runs the game logic; returns 1 when the screens need to be drawn again (the game sits still most
+ * of the time, and not redrawing then saves the Old 3DS's slow CPU). */
+int core_tick(double dt, float lx, float ly, float rx, float ry);
+void core_draw(void);
 void core_touch(int kind, int id, float x, float y);  /* kind 0 down, 1 move, 2 up; bottom screen pixels */
 void core_button(const char *name, int down);
 void core_ime_text(const char *s);                    /* one keyboard result, or "\n" / "\b" */

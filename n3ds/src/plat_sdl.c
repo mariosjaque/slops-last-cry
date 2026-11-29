@@ -44,7 +44,7 @@ void gfx_tex_upload(GTex *t, const unsigned char *px) {
     } else SDL_UpdateTexture(t->t, NULL, px, t->w * 4);
 }
 void gfx_tex_free(GTex *t) { if (t) { SDL_DestroyTexture(t->t); free(t); } }
-void gfx_target(int s) { cur = s; SDL_SetRenderTarget(ren, scr[s]); SDL_RenderSetClipRect(ren, NULL); }
+void gfx_target(int s) { cur = s; SDL_SetRenderTarget(ren, scr[s]); SDL_RenderSetClipRect(ren, NULL); SDL_SetRenderDrawBlendMode(ren, SDL_BLENDMODE_BLEND); }
 void gfx_image(GTex *t, float sx, float sy, float sw, float sh, float px, float py, float cx, float cy,
                float w, float h, float angle, unsigned char r, unsigned char g, unsigned char b, unsigned char a, int solid) {
     SDL_Rect src = { (int)(sx + 0.5f), (int)(sy + 0.5f), (int)(sw + 0.5f), (int)(sh + 0.5f) };
@@ -72,6 +72,7 @@ void plat_audio_lock(void) { if (adev) SDL_LockAudioDevice(adev); }
 void plat_audio_unlock(void) { if (adev) SDL_UnlockAudioDevice(adev); }
 void plat_ime(int on, const char *initial) { (void)initial; ime_on = on; if (on) SDL_StartTextInput(); else SDL_StopTextInput(); }
 int plat_accel(float out[3]) { (void)out; return 0; }
+void plat_mem(double out[2]) { out[0] = out[1] = 0; }
 void plat_quit(void) { }
 void plat_screenshot(const char *path) { shot_path = strdup(path); shot_frames = 2; }
 static void audio_cb(void *ud, Uint8 *stream, int bytes) { (void)ud; core_mix((short *)stream, bytes / 4); }
@@ -116,9 +117,11 @@ int main(int argc, char **argv) {
     want.freq = AUDIO_RATE; want.format = AUDIO_S16SYS; want.channels = 2; want.samples = 1024; want.callback = audio_cb;
     adev = SDL_OpenAudioDevice(NULL, 0, &want, &have, 0);
     if (adev) SDL_PauseAudioDevice(adev, 0);
-    if (!core_init(scripts, nscripts, 0)) return 1;
+    /* SLC_OLD3DS=1 tests the Old 3DS mode (smaller caches, redraw only when needed) */
+    int low = getenv("SLC_OLD3DS") != NULL;
+    if (!core_init(scripts, nscripts, 0, low, 1)) return 1;
 
-    double last = plat_time(), prof_t = 0; long prof_n = 0;
+    double last = plat_time(), prof_t = 0; long prof_n = 0, prof_d = 0;
     int down = 0;
     while (core_running) {
         SDL_Event e;
@@ -147,10 +150,13 @@ int main(int argc, char **argv) {
             }
         }
         double now = plat_time(), dt = now - last; last = now;
-        for (int s = 0; s < 2; s++) { SDL_SetRenderTarget(ren, scr[s]); SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren); }
-        gfx_target(0);
         double f0 = plat_time();
-        core_frame(dt, 0, 0, 0, 0);
+        if (core_tick(dt, 0, 0, 0, 0)) {   /* the screens keep their last picture otherwise */
+            for (int s = 0; s < 2; s++) { SDL_SetRenderTarget(ren, scr[s]); SDL_SetRenderDrawColor(ren, 0, 0, 0, 255); SDL_RenderClear(ren); }
+            gfx_target(0);
+            core_draw();
+            prof_d++;
+        }
         prof_t += plat_time() - f0; prof_n++;
         SDL_SetRenderTarget(ren, NULL);
         SDL_SetRenderDrawColor(ren, 40, 40, 44, 255);
@@ -165,7 +171,7 @@ int main(int argc, char **argv) {
         SDL_RenderPresent(ren);
         SDL_Delay(14);
     }
-    if (getenv("SLC_PROFILE")) SDL_Log("frame: %.2f ms average over %ld frames", prof_t * 1000 / (prof_n ? prof_n : 1), prof_n);
+    if (getenv("SLC_PROFILE")) SDL_Log("frame: %.2f ms average over %ld frames, %ld drawn", prof_t * 1000 / (prof_n ? prof_n : 1), prof_n, prof_d);
     core_shutdown();
     if (adev) SDL_CloseAudioDevice(adev);
     SDL_Quit();

@@ -24,6 +24,10 @@ function updTH() { TH = SCR[textScr()][1]; }
 function useScr(i) { H = SCR[i][1]; regionsOn = i === UI; if (DUAL) host.target(i); }
 const DATA = host.dataDir, APPD = host.appDir;
 let NOW = 0;
+// The 3DS only redraws while something moves (see needDraw); anything that changes the picture
+// asks for frames until a given time.
+let drawUntil = 0, lastDraw = -10;
+function poke(t) { const u = NOW + (t == null ? 0.4 : t); if (u > drawUntil) drawUntil = u; }
 const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
 const vol01 = (v) => clamp(+v || 0, 0, 1);
 const easeInOut = (p) => p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
@@ -39,6 +43,7 @@ function runTimers() {
   for (let guard = 0; guard < 50; guard++) {
     const due = timers.filter(t => t.at <= NOW); if (!due.length) return;
     timers = timers.filter(t => t.at > NOW);
+    poke(0.3);
     for (const t of due) { try { t.fn(); } catch (e) { log('timer error', e, e.stack); } }
   }
 }
@@ -46,8 +51,8 @@ function runTimers() {
 class Tw {
   constructor(v) { this.a = v; this.b = v; this.t0 = 0; this.d = 0; this.e = null; }
   get v() { if (this.d <= 0) return this.b; const p = clamp((NOW - this.t0) / this.d, 0, 1); return this.a + (this.b - this.a) * (this.e ? this.e(p) : p); }
-  to(b, d, e) { const cur = this.v; this.a = cur; this.b = b; this.t0 = NOW; this.d = d || 0; this.e = e || null; return this; }
-  set(v) { this.a = this.b = v; this.d = 0; return this; }
+  to(b, d, e) { const cur = this.v; this.a = cur; this.b = b; this.t0 = NOW; this.d = d || 0; this.e = e || null; poke(this.d + 0.1); return this; }
+  set(v) { this.a = this.b = v; this.d = 0; poke(0.1); return this; }
   get done() { return this.d <= 0 || NOW >= this.t0 + this.d; }
 }
 
@@ -285,14 +290,17 @@ function playMovie(file, rep) {
   if (MOV.track.dead) MOV.track = null;
 }
 function stopMovie() { if (MOV.id >= 0) host.movieClose(MOV.id); if (MOV.track) MOV.track.kill(); MOV.id = -1; MOV.track = null; MOV.file = ''; }
+// the Old 3DS decodes every other frame (7.5 per second): its CPU can't keep up with 15
+function movieFrameNo() { const f = Math.floor((NOW - MOV.t0) * MOV.fps); return host.lowEnd ? f & ~1 : f; }
 function drawMovie() {
   if (MOV.id < 0) return;
-  let f = Math.floor((NOW - MOV.t0) * MOV.fps);
+  let f = movieFrameNo();
   if (f >= MOV.n) { if (MOV.rep === -1) { MOV.t0 = NOW; f = 0; } else { stopMovie(); return; } }
+  MOV.shown = f;
   const id = host.movieFrame(MOV.id, f);
   if (id > 0) drawCover({ id, w: MOV.w, h: MOV.h }, 0, 0, W, H, 1);
 }
-function shake() { if (S.fx === 'shake') shakeT = NOW; }
+function shake() { if (S.fx === 'shake') { shakeT = NOW; poke(0.6); } }
 function shakeOffset() {
   const p = (NOW - shakeT) / 0.45; if (p < 0 || p > 1) return [0, 0];
   const k = [[0, 0], [-9, 3], [8, -4], [-6, 2], [5, -2], [0, 0]], i = Math.floor(p * 5), f = p * 5 - i;
@@ -715,7 +723,7 @@ function pickChoice(box) {
   if (/^nameInput/.test(box.item.sel)) { choose(box.item.sel); return; }
   busy = true;
   dim.to(0, 0.3);
-  pg.choiceAnim = { box, t0: NOW };
+  pg.choiceAnim = { box, t0: NOW }; poke(2.1);
   setTimer(() => { busy = false; pg.choiceAnim.done = true; choose(box.item.sel); }, 2000);
 }
 function focusChoices() {
@@ -749,10 +757,10 @@ function loadState(s) {
 let screen = 'boot';   // boot | logos | title | names | game
 const overlays = [];   // stack of { draw, tap, button, ... }
 function anyOverlay() { return overlays.length > 0; }
-function pushOverlay(o) { o.t0 = NOW; overlays.push(o); return o; }
+function pushOverlay(o) { o.t0 = NOW; overlays.push(o); poke(0.7); return o; }
 function popOverlay(o) { const i = overlays.indexOf(o || overlays[overlays.length - 1]); if (i >= 0) overlays.splice(i, 1); }
 let toastMsg = '', toastT = -10;
-function toast(m) { toastMsg = m; toastT = NOW; }
+function toast(m) { toastMsg = m; toastT = NOW; poke(2.3); }
 function enterGame() { inGame = true; screen = 'game'; Audio_.stopAll(0.5); }
 function toTitle() {
   overlays.length = 0;
@@ -1103,6 +1111,7 @@ function gameTap(x, y) {
   else if (apart()) { pg.scroll.target = clamp(pg.scrollY + TH * 0.75, 0, maxScroll(pg)); sbarT = NOW; }   // the text is on the other screen: a tap reads on
 }
 function scrollBy(st, d) {
+  poke(0.7);
   if (st === cur) { st.scrollY = clamp(st.scrollY + d, 0, maxScroll(st)); sbarT = NOW; }
   else st.helpScroll = clamp((st.helpScroll || 0) + d, 0, helpMax(st));
 }
@@ -1455,6 +1464,10 @@ function openSettings() {
     DUAL ? { label: 'Text screen', detail: S.ts === 'bottom' ? 'Touch screen' : 'Top screen', fn: () => push(choice('Text screen', 'ts', [['top', 'Top screen'], ['bottom', 'Touch screen']], () => { updTH(); relayoutAll(); })) } : null,
     DUAL ? { label: 'Top screen side', detail: S.rot === 270 ? 'Right' : 'Left', fn: () => push(choice('Top screen side', 'rot', [[90, 'Left'], [270, 'Right']], () => host.setRotation(S.rot))) }
       : { label: 'Screen orientation', detail: S.rot === 270 ? 'Rotate left' : 'Rotate right', fn: () => push(choice('Screen orientation', 'rot', [[90, 'Rotate right'], [270, 'Rotate left']], () => host.setRotation(S.rot))) },
+    DUAL && host.new3ds ? { label: 'Old 3DS mode', detail: oldModeLabel(), fn: () => push(page('Old 3DS mode', () => [
+      { note: 'Runs the game the way it runs on an Old 3DS (slower processor, less memory) to test it on a New 3DS. Takes effect when the game is started again.' },
+      { label: 'Automatic', check: !oldModeOn(), fn: () => { host.write(DATA + 'old3ds.txt', 'auto'); toast('Restart the game to apply'); } },
+      { label: 'Always on', check: oldModeOn(), fn: () => { host.write(DATA + 'old3ds.txt', 'on'); toast('Restart the game to apply'); } }])) } : null,
     { label: 'Back up saves', fn: backupSaves },
     { label: 'Restore saves', fn: restoreSaves },
     { label: 'Erase progress', danger: 1, fn: resetProgress }
@@ -1516,6 +1529,8 @@ function openSettings() {
   o.tap = () => { };
   o.scrollFn = (d) => { o.scroll = clamp((o.scroll || 0) + d, 0, Math.max(0, (o.contentH || 0) - H + 40)); };
 }
+function oldModeOn() { return /^on/.test(host.read(DATA + 'old3ds.txt') || ''); }
+function oldModeLabel() { return oldModeOn() ? 'Always' : 'Auto'; }
 function drawPreview(r) {
   host.clip(r.x, r.y, r.w, r.h);
   drawCover(img(imgKey('gerende2.jpg')), r.x, r.y, r.w, r.h, 1);
@@ -1564,10 +1579,11 @@ function main() {
   started = true;
   playLogos(() => openTitle());
 }
-function frame(dt, lx, ly, rx, ry) {
+// tick: the game logic, every frame. draw: both screens. The Vita calls frame (both, every frame);
+// the 3DS host calls tick and only draws when it returns true.
+function tick(dt, lx, ly, rx, ry) {
   NOW = host.time();
-  regions = [];
-  if (!started) { drawBoot(); return; }
+  if (!started) return true;
   runTimers();
   Audio_.tick();
   if (Math.floor(NOW) !== Math.floor(NOW - dt)) sndGC();
@@ -1583,9 +1599,28 @@ function frame(dt, lx, ly, rx, ry) {
   if (cur && cur.dirty) relayout(cur);
   // 3DS has no two-finger tap: holding a finger still on the touch screen opens the Table of Contents
   if (DUAL && gesture && !gesture.moved && !gesture.held && NOW - gesture.t0 > 0.7 && touches.size === 1 && screen === 'game' && !anyOverlay() && cur && !busy) { gesture.held = true; openToc(); }
+  return needDraw();
+}
+function needDraw() {
+  if (NOW < drawUntil || NOW - lastDraw > 1) return true;   // and once a second, just in case
+  if (screen === 'logos' || screen === 'boot') return true;
+  if (screen === 'title' && title && NOW - title.t0 < 3.2) return true;
+  if (screen === 'names' && namesSt && namesSt.leaving) return true;
+  if (MOV.id >= 0 && movieFrameNo() !== MOV.shown) return true;
+  if (cur && cur.choiceAnim) return true;
+  const st = scrollTarget();
+  if (st && st.scroll && (st.scroll.v || st.scroll.target != null)) return true;
+  if (gesture && touches.size) return true;
+  return false;
+}
+function draw() {
+  lastDraw = NOW;
+  regions = [];
+  if (!started) { drawBoot(); return; }
   for (let i = 0; i < SCR.length; i++) drawScreen(i);
   useScr(UI);
 }
+function frame(dt, lx, ly, rx, ry) { tick(dt, lx, ly, rx, ry); draw(); }
 function drawScreen(i) {
   useScr(i);
   const ui = i === UI;
@@ -1618,10 +1653,12 @@ function drawBoot() {
   }
 }
 const _onButton = onButton;
-globalThis.onButton = function (n, d) { if (!started) { if (d) host.quit(); return; } _onButton(n, d); };
+globalThis.onButton = function (n, d) { poke(0.6); if (!started) { if (d) host.quit(); return; } _onButton(n, d); };
 const _onTouch = onTouch;
-globalThis.onTouch = function (k, id, x, y, r) { if (!started) { if (k === 2) host.quit(); return; } _onTouch(k, id, x, y, r); };
-globalThis.onIME = onIME;
+globalThis.onTouch = function (k, id, x, y, r) { poke(0.6); if (!started) { if (k === 2) host.quit(); return; } _onTouch(k, id, x, y, r); };
+globalThis.onIME = function (s) { poke(0.6); onIME(s); };
 globalThis.onWheel = onWheel;
 globalThis.frame = frame;
+globalThis.tick = tick;
+globalThis.draw = draw;
 globalThis.main = main;

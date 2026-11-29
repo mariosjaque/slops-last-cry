@@ -53,10 +53,14 @@ Requires Android 8.0 or newer with an up-to-date Android System WebView (Chrome 
 5. Install the vpk file on your Vita.
 6. Launch the game and you're ready to play.
 
-## New 3DS version
+## 3DS version (New 3DS and Old 3DS)
 
 Held sideways like a book: one screen shows the text, the other the picture, and choices and menus are on the touch screen.
 Settings has **Text screen** (top or touch screen) and **Top screen side** (left or right).
+
+On an Old 3DS the game runs in a lighter mode by itself: it only redraws while something moves, keeps fewer pictures
+in memory, runs animations at 30 fps and movies at 7.5 fps. On a New 3DS, **Settings > Old 3DS mode > Always on** runs it
+the same way (at the Old 3DS's speed and memory) for testing. Frame times and memory use are written to `sdmc:/3ds/slc/log.txt`.
 
 1. Download `slops-last-cry.3dsx` and `slops-last-cry-web.zip` from the latest release and unzip the zip into a folder.
 2. Open `setup.html` in **Chrome or Edge**, choose your `.ipa` and the unzipped folder, then press **Make 3DS files**.

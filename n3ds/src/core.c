@@ -36,6 +36,7 @@ static int rotation = 90;       /* 90: top screen on the left, 270: on the right
 static int cur_scr = 0;
 static unsigned frame_no = 0;
 static int audio_paused = 0;
+static int low_end = 0;          /* Old 3DS mode: smaller caches */
 
 /* ------------------------------------------------------------------ screens */
 static const int PW[2] = { 400, 320 };          /* physical widths (landscape) */
@@ -219,7 +220,7 @@ static TextEntry *text_get(int fi, const char *s) {
     if (e->t) gfx_tex_upload(e->t, bmp);
     free(bmp);
     e->next = tcache[h]; tcache[h] = e;
-    if (++tc_count > 700) tc_evict(90);
+    if (++tc_count > (low_end ? 280 : 700)) tc_evict(low_end ? 45 : 90);
     return e;
 }
 
@@ -630,6 +631,16 @@ FN(h_ime) {
     return JS_UNDEFINED;
 }
 FN(h_imeActive) { UNUSED; return JS_FALSE; }
+/* memInfo() -> [JS heap in use, free main heap, free graphics memory] in bytes */
+FN(h_memInfo) {
+    UNUSED; JSMemoryUsage u; JS_ComputeMemoryUsage(rt, &u);
+    double m[2] = { 0, 0 }; plat_mem(m);
+    JSValue a = JS_NewArray(c);
+    JS_SetPropertyUint32(c, a, 0, JS_NewFloat64(c, (double)u.malloc_size));
+    JS_SetPropertyUint32(c, a, 1, JS_NewFloat64(c, m[0]));
+    JS_SetPropertyUint32(c, a, 2, JS_NewFloat64(c, m[1]));
+    return a;
+}
 FN(h_shot) { UNUSED; const char *p = JS_ToCString(c, A(0)); if (p) { plat_screenshot(p); JS_FreeCString(c, p); } return JS_UNDEFINED; }
 
 static const JSCFunctionListEntry host_funcs[] = {
@@ -646,6 +657,7 @@ static const JSCFunctionListEntry host_funcs[] = {
     JS_CFUNC_DEF("audioPause", 1, h_audioPause),
     JS_CFUNC_DEF("movieOpen", 1, h_movieOpen), JS_CFUNC_DEF("movieInfo", 1, h_movieInfo), JS_CFUNC_DEF("movieFrame", 2, h_movieFrame), JS_CFUNC_DEF("movieClose", 1, h_movieClose),
     JS_CFUNC_DEF("accel", 0, h_accel), JS_CFUNC_DEF("ime", 2, h_ime), JS_CFUNC_DEF("imeActive", 0, h_imeActive), JS_CFUNC_DEF("screenshot", 1, h_shot),
+    JS_CFUNC_DEF("memInfo", 0, h_memInfo),
 };
 
 /* ------------------------------------------------------------------ calling into JS */
@@ -681,16 +693,50 @@ void core_touch(int kind, int id, float x, float y) {
     JSValue v[5] = { JS_NewInt32(ctx, kind), JS_NewInt32(ctx, id), JS_NewFloat64(ctx, cx), JS_NewFloat64(ctx, cy), JS_FALSE };
     call_js("onTouch", 5, v);
 }
-void core_frame(double dt, float lx, float ly, float rx, float ry) {
-    JSValue v[5] = { JS_NewFloat64(ctx, dt), JS_NewFloat64(ctx, lx), JS_NewFloat64(ctx, ly), JS_NewFloat64(ctx, rx), JS_NewFloat64(ctx, ry) };
-    call_js("frame", 5, v);
+/* frame statistics, written to the log every few seconds so slow spots can be found on the console */
+static double st_tick = 0, st_draw = 0, st_dmax = 0, st_t0 = -1; static int st_ticks = 0, st_draws = 0;
+static void perf_log(void) {
+    double now = plat_time();
+    if (st_t0 < 0) st_t0 = now;
+    if (now - st_t0 < 10) return;
+    JSMemoryUsage u; JS_ComputeMemoryUsage(rt, &u);
+    double m[2] = { 0, 0 }; plat_mem(m);
+    char b[256];
+    snprintf(b, sizeof b, "perf: %d ticks %.2f ms, %d draws %.2f ms (max %.1f) | js %.1f MB, heap free %.1f MB, gfx free %.1f MB, text %d",
+             st_ticks, st_ticks ? st_tick * 1000 / st_ticks : 0, st_draws, st_draws ? st_draw * 1000 / st_draws : 0, st_dmax * 1000,
+             u.malloc_size / 1048576.0, m[0] / 1048576.0, m[1] / 1048576.0, tc_count);
+    plat_log(b);
+    st_tick = st_draw = st_dmax = 0; st_ticks = st_draws = 0; st_t0 = now;
+}
+int core_tick(double dt, float lx, float ly, float rx, float ry) {
+    double t0 = plat_time();
+    JSValue g = JS_GetGlobalObject(ctx), f = JS_GetPropertyStr(ctx, g, "tick");
+    int need = 1;
+    if (JS_IsFunction(ctx, f)) {
+        JSValue v[5] = { JS_NewFloat64(ctx, dt), JS_NewFloat64(ctx, lx), JS_NewFloat64(ctx, ly), JS_NewFloat64(ctx, rx), JS_NewFloat64(ctx, ry) };
+        JSValue r = JS_Call(ctx, f, g, 5, v);
+        if (JS_IsException(r)) dump_error(); else need = JS_ToBool(ctx, r);
+        JS_FreeValue(ctx, r);
+        for (int i = 0; i < 5; i++) JS_FreeValue(ctx, v[i]);
+        JSContext *c2; while (JS_ExecutePendingJob(rt, &c2) > 0) { }
+    }
+    JS_FreeValue(ctx, f); JS_FreeValue(ctx, g);
+    st_tick += plat_time() - t0; st_ticks++;
+    perf_log();
+    return need;
+}
+void core_draw(void) {
+    double t0 = plat_time();
+    call_js("draw", 0, NULL);
     frame_no++;
-    if (frame_no % 30 == 0 && tc_count > 300) tc_evict(240);
+    if (frame_no % 30 == 0 && tc_count > (low_end ? 160 : 300)) tc_evict(low_end ? 120 : 240);
+    double d = plat_time() - t0; st_draw += d; st_draws++; if (d > st_dmax) st_dmax = d;
 }
 
-int core_init(const char **scripts, int n, int is_console) {
+int core_init(const char **scripts, int n, int is_console, int low, int new3ds) {
+    low_end = low;
     rt = JS_NewRuntime();
-    JS_SetMemoryLimit(rt, 80 * 1024 * 1024);
+    JS_SetMemoryLimit(rt, (low ? 30 : 80) * 1024 * 1024);
     JS_SetMaxStackSize(rt, 512 * 1024);
     ctx = JS_NewContext(rt);
     JSValue g = JS_GetGlobalObject(ctx), h = JS_NewObject(ctx);
@@ -703,7 +749,9 @@ int core_init(const char **scripts, int n, int is_console) {
     JS_SetPropertyStr(ctx, h, "enterCircle", JS_FALSE);
     JS_SetPropertyStr(ctx, h, "sndExt", JS_NewString(ctx, ".slca"));
     JS_SetPropertyStr(ctx, h, "audioRate", JS_NewInt32(ctx, AUDIO_RATE));
-    JS_SetPropertyStr(ctx, h, "imgCache", JS_NewInt32(ctx, 16));
+    JS_SetPropertyStr(ctx, h, "imgCache", JS_NewInt32(ctx, low ? 6 : 16));
+    JS_SetPropertyStr(ctx, h, "lowEnd", JS_NewBool(ctx, low));
+    JS_SetPropertyStr(ctx, h, "new3ds", JS_NewBool(ctx, new3ds));
     JS_SetPropertyStr(ctx, g, "host", h);
     JS_FreeValue(ctx, g);
     for (int k = 0; k < n; k++) {

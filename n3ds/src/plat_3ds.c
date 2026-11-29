@@ -11,10 +11,46 @@
 #include <string.h>
 #include <math.h>
 #include <sys/stat.h>
+#include <malloc.h>
+#include <3ds/allocator/mappable.h>
 
 const char *APP_DIR = "romfs:/";
 const char *DATA_DIR = "sdmc:/3ds/slc/";
 u32 __stacksize__ = 1024 * 1024;   /* QuickJS needs a deeper stack than the default */
+
+/* ------------------------------------------------------------------ memory split
+ * libctru gives up to 32 MB to the GPU-visible (linear) heap. The game needs far less of it (pictures
+ * are small), and on an Old 3DS (64 MB in all) the JavaScript heap needs every megabyte it can get,
+ * so there the linear heap is kept to 14 MB. */
+extern char *fake_heap_start, *fake_heap_end;
+extern u32 __ctru_heap, __ctru_linear_heap, __ctru_heap_size, __ctru_linear_heap_size;
+#define OLD_LINEAR (14u << 20)
+#define OLD_HEAP_TARGET (42u << 20)   /* what an Old 3DS is expected to leave for the main heap */
+void __system_allocateHeaps(void) {
+    Handle reslimit = 0;
+    if (R_FAILED(svcGetResourceLimit(&reslimit, CUR_PROCESS_HANDLE))) svcBreak(USERBREAK_PANIC);
+    s64 maxCommit = 0, currentCommit = 0; ResourceLimitType t = RESLIMIT_COMMIT;
+    svcGetResourceLimitLimitValues(&maxCommit, reslimit, &t, 1);
+    svcGetResourceLimitCurrentValues(&currentCommit, reslimit, &t, 1);
+    svcCloseHandle(reslimit);
+    u32 remaining = (u32)(maxCommit - currentCommit) & ~0xFFF;
+    u32 heap_area = OS_HEAP_AREA_END - OS_HEAP_AREA_BEGIN;
+    if (remaining >= (96u << 20)) __ctru_linear_heap_size = 32u << 20;      /* New 3DS */
+    else if (remaining > (OLD_LINEAR + (16u << 20))) __ctru_linear_heap_size = OLD_LINEAR;
+    else __ctru_linear_heap_size = (remaining / 3) & ~0xFFF;
+    __ctru_heap_size = remaining - __ctru_linear_heap_size;
+    if (__ctru_heap_size > heap_area) { __ctru_linear_heap_size += __ctru_heap_size - heap_area; __ctru_heap_size = heap_area; }
+    if (R_FAILED(svcControlMemory(&__ctru_heap, OS_HEAP_AREA_BEGIN, 0x0, __ctru_heap_size, MEMOP_ALLOC, MEMPERM_READ | MEMPERM_WRITE))) svcBreak(USERBREAK_PANIC);
+    if (R_FAILED(svcControlMemory(&__ctru_linear_heap, 0x0, 0x0, __ctru_linear_heap_size, MEMOP_ALLOC_LINEAR, MEMPERM_READ | MEMPERM_WRITE))) svcBreak(USERBREAK_PANIC);
+    mappableInit(OS_MAP_AREA_BEGIN, OS_MAP_AREA_END);
+    fake_heap_start = (char *)__ctru_heap;
+    fake_heap_end = fake_heap_start + __ctru_heap_size;
+}
+void plat_mem(double out[2]) {
+    struct mallinfo mi = mallinfo();
+    out[0] = (double)__ctru_heap_size - mi.arena + mi.fordblks;
+    out[1] = (double)linearSpaceFree();
+}
 
 static C3D_RenderTarget *tgt[2];
 static int cur = 0;
@@ -179,10 +215,11 @@ static void audio_exit(void) {
     if (abuf) { ndspChnWaveBufClear(0); ndspExit(); linearFree(abuf); abuf = NULL; }
 }
 static aptHookCookie hook;
+static volatile int force_draw = 0;   /* redraw for a while after the HOME menu, sleep or the keyboard */
 static void apt_cb(APT_HookType t, void *p) {
     (void)p;
     if (t == APTHOOK_ONSUSPEND || t == APTHOOK_ONSLEEP) core_set_paused(1);
-    else if (t == APTHOOK_ONRESTORE || t == APTHOOK_ONWAKEUP) core_set_paused(0);
+    else if (t == APTHOOK_ONRESTORE || t == APTHOOK_ONWAKEUP) { core_set_paused(0); force_draw = 30; }
 }
 
 /* ------------------------------------------------------------------ main loop */
@@ -193,12 +230,27 @@ static const struct { u32 key; const char *name; } KEYS[] = {
 };
 static float axis(int v) { float f = v / 150.0f; return f > 1 ? 1 : f < -1 ? -1 : f; }
 
+/* Old 3DS mode: on an Old 3DS, or forced on a New 3DS for testing (sdmc:/3ds/slc/old3ds.txt says "on") */
+static int forced_old(void) {
+    FILE *f = fopen("sdmc:/3ds/slc/old3ds.txt", "rb"); char b[8] = { 0 };
+    if (!f) return 0;
+    fread(b, 1, sizeof b - 1, f); fclose(f);
+    return !strncmp(b, "on", 2);
+}
 int main(void) {
-    osSetSpeedupEnable(true);
+    bool is_new = false; APT_CheckNew3DS(&is_new);
+    int low = !is_new || forced_old();
+    osSetSpeedupEnable(!low);   /* forced mode also runs the New 3DS at the Old 3DS's 268 MHz without its extra cache */
+    static void *ballast_heap = NULL, *ballast_linear = NULL;
+    if (low && is_new) {        /* ...and with the Old 3DS's memory */
+        if (__ctru_heap_size > OLD_HEAP_TARGET) ballast_heap = malloc(__ctru_heap_size - OLD_HEAP_TARGET);
+        if (__ctru_linear_heap_size > OLD_LINEAR) ballast_linear = linearAlloc(__ctru_linear_heap_size - OLD_LINEAR);
+    }
     gfxInitDefault();
     C3D_Init(C3D_DEFAULT_CMDBUF_SIZE * 2);
     C2D_Init(8192);
     C2D_Prepare();
+    if (low) C3D_FrameRate(30);
     tgt[0] = C2D_CreateScreenTarget(GFX_TOP, GFX_LEFT);
     tgt[1] = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     romfsInit();
@@ -208,8 +260,14 @@ int main(void) {
     aptHook(&hook, apt_cb, NULL);
     audio_init();
 
+    {
+        char b[160]; double m[2]; plat_mem(m);
+        snprintf(b, sizeof b, "Slop's Last Cry 3DS: %s 3DS, %s mode; heap %.1f MB free, graphics %.1f MB free", is_new ? "New" : "Old", low ? "Old 3DS" : "New 3DS", m[0] / 1048576.0, m[1] / 1048576.0);
+        plat_log(b);
+    }
+    (void)ballast_heap; (void)ballast_linear;
     const char *scripts[1] = { "game.js" };
-    int ok = core_init(scripts, 1, 1);
+    int ok = core_init(scripts, 1, 1, low, is_new);
     double last = plat_time();
     int touching = 0; touchPosition lastTouch = { 0, 0 };
     while (ok && core_running && aptMainLoop()) {
@@ -234,17 +292,20 @@ int main(void) {
             SwkbdButton b = swkbdInputText(&kb, out, sizeof out);
             if (b == SWKBD_BUTTON_CONFIRM && out[0]) core_ime_text(out);
             core_ime_text("\n");
-            last = plat_time();
+            last = plat_time(); force_draw = 30;
         }
         circlePosition cp, cs; hidCircleRead(&cp); hidCstickRead(&cs);
         double now = plat_time(), dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
+        int need = core_tick(dt, axis(cp.dx), -axis(cp.dy), axis(cs.dx), -axis(cs.dy));
+        if (force_draw > 0) { force_draw--; need = 1; }
+        if (!need) { gspWaitForVBlank(); continue; }   /* nothing moved: the screens keep their picture */
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         free_pending();
         C2D_TargetClear(tgt[0], C2D_Color32(0, 0, 0, 255));
         C2D_TargetClear(tgt[1], C2D_Color32(0, 0, 0, 255));
         gfx_target(0);
-        core_frame(dt, axis(cp.dx), -axis(cp.dy), axis(cs.dx), -axis(cs.dy));
+        core_draw();
         C3D_FrameEnd(0);
     }
     audio_exit();
