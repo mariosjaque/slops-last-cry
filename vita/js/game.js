@@ -81,22 +81,26 @@ function imgKey(name) {
 
 // ---------- images ----------
 const IMG = new Map();   // key -> { id, w, h, used }
+const IMGMISS = new Set();   // pictures that are not in the data folder
 function img(key) {
-  if (!key) return null;
+  if (!key || IMGMISS.has(key)) return null;
   let e = IMG.get(key);
   if (!e) {
     const lg = D.imgsize && D.imgsize[key];   // the 3DS files are scaled down; layout uses the original size
     const id = host.loadImage(DATA + 'img/' + key, 1024, lg ? lg[0] : 0, lg ? lg[1] : 0);
-    if (id < 0) { e = { id: -1, w: 0, h: 0 }; }
-    else { const sz = host.imageSize(id); e = { id, w: sz[0], h: sz[1] }; }
+    if (id < 0) { IMGMISS.add(key); return null; }
+    const sz = host.imageSize(id); e = { id, w: sz[0], h: sz[1] };
     IMG.set(key, e);
-    if (IMG.size > (host.imgCache || 40)) {   // keep texture memory down: drop the least recently used pictures
-      const old = Array.from(IMG.entries()).filter(([k, v]) => k !== key && v.id > 0 && NOW - v.used > 5).sort((a, b) => a[1].used - b[1].used).slice(0, 10);
-      for (const [k, v] of old) { host.freeImage(v.id); IMG.delete(k); }
+    // keep texture memory down: drop the least recently used pictures that are not on screen right now
+    // (when reading fast, pictures pile up within seconds, so no minimum age beyond that)
+    const cap = host.imgCache || 40;
+    if (IMG.size > cap) {
+      const old = Array.from(IMG.entries()).filter(([k, v]) => k !== key && NOW - v.used > 0.5).sort((a, b) => a[1].used - b[1].used);
+      for (const [k, v] of old) { if (IMG.size <= cap) break; host.freeImage(v.id); IMG.delete(k); }
     }
   }
   e.used = NOW;
-  return e.id > 0 ? e : null;
+  return e;
 }
 const eimg = (n) => img('engine/' + n);
 function drawCover(e, x, y, w, h, a, ang) {
@@ -175,7 +179,7 @@ function saveGlobal() {
   gTimer = setTimer(() => {
     const gf = {}; for (const k in flags) if (!LOCAL.test(k)) gf[k] = flags[k];
     LS.set('global', { flags: gf, visited: Array.from(visited), chapters: chapSeen });
-  }, 300);
+  }, 1000);
 }
 function localFlags() { const o = {}; for (const k in flags) if (LOCAL.test(k)) o[k] = flags[k]; return o; }
 function setLocalFlags(o) { for (const k in flags) if (LOCAL.test(k)) delete flags[k]; Object.assign(flags, o || {}); }
@@ -595,6 +599,7 @@ function mount(id, opt) {
     else trail[pos].ctx = ctx;
   }
   cur = pg;
+  log('page', id);
   pg.km = makeKm(pg);
   bright.set(0);
   pg.fns = compileScript(pg);      // runs the page's top-level code (setBg...)
@@ -742,7 +747,9 @@ function snapshot() {
   if (!cur) return null;
   return { id: cur.id, ctx: cur.ctx, locals: cur.localsAtEntry, names, bg: bgName, time: host.now(), title: chapterTitleFor(cur.id, cur.ctx), hist: history.slice(-400), trail: trail.slice(-600) };
 }
-function autosave() { const s = snapshot(); if (s) LS.set('auto', s); }
+// written a second after the last page change, so reading fast doesn't write the SD card / memory card on every page
+let asT = 0;
+function autosave() { clearTimer(asT); asT = setTimer(() => { const s = snapshot(); if (s) LS.set('auto', s); }, 1000); }
 function loadState(s) {
   if (!s || !D.pages[s.id]) { toast('No saved data'); return; }
   names = s.names || names; LS.set('names', names);

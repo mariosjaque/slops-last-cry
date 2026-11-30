@@ -56,6 +56,7 @@ void core_mix(short *out, int frames);                /* stereo, AUDIO_RATE */
 void core_set_paused(int p);
 int core_rotation(void);
 void core_shutdown(void);
+const char *core_last_page(void);                     /* for the freeze report */
 extern int core_running;
 
 #endif

@@ -126,15 +126,15 @@ void gfx_clip(int on, int x, int y, int w, int h) {
     C2D_Flush();
     if (!on) { C3D_SetScissor(GPU_SCISSOR_DISABLE, 0, 0, 0, 0); return; }
     int pw = cur ? 320 : 400;
-    if (w <= 0 || h <= 0) { x = 0; y = 0; w = 0; h = 0; }
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > pw) w = pw - x;
-    if (y + h > SCR_H) h = SCR_H - y;
-    if (w < 0) w = 0;
-    if (h < 0) h = 0;
+    int x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + w > pw ? pw : x + w, y1 = y + h > SCR_H ? SCR_H : y + h;
+    if (w <= 0 || h <= 0 || x1 <= x0 || y1 <= y0) {
+        /* nothing may be drawn: an empty scissor box is not something to hand the GPU (it happens on
+         * the first frame of every page turn), so discard the whole screen instead */
+        C3D_SetScissor(GPU_SCISSOR_INVERT, 0, 0, SCR_H, pw);
+        return;
+    }
     /* the framebuffers are stored rotated: screen x runs along the buffer's height */
-    C3D_SetScissor(GPU_SCISSOR_NORMAL, SCR_H - (y + h), pw - (x + w), SCR_H - y, pw - x);
+    C3D_SetScissor(GPU_SCISSOR_NORMAL, SCR_H - y1, pw - x1, SCR_H - y0, pw - x0);
 }
 
 /* ------------------------------------------------------------------ misc */
@@ -214,12 +214,38 @@ static void audio_exit(void) {
     if (athread) { athread_run = 0; LightEvent_Signal(&aevent); threadJoin(athread, U64_MAX); threadFree(athread); athread = NULL; }
     if (abuf) { ndspChnWaveBufClear(0); ndspExit(); linearFree(abuf); abuf = NULL; }
 }
+/* ------------------------------------------------------------------ freeze report
+ * A watchdog thread notes where the main loop was if it stops for 5 seconds, in
+ * sdmc:/3ds/slc/freeze.txt, so a freeze on the console can be tracked down. */
+enum { ST_INPUT = 1, ST_KEYBOARD, ST_TICK, ST_FRAMEBEGIN, ST_DRAW, ST_FRAMEEND, ST_IDLE };
+static const char *STAGE_NAMES[] = { "?", "reading input", "system keyboard", "game logic (tick)", "waiting for the GPU (frame begin)", "drawing (draw)", "finishing the frame", "idle wait" };
+static volatile int stage = 0;
+static volatile u64 beat = 0;
+static volatile int wd_run = 1, suspended = 0;
+static Thread wd_thread = NULL;
+static void watchdog(void *arg) {
+    (void)arg; u64 last = 0; int reported = 0, still = 0;
+    while (wd_run) {
+        svcSleepThread(1000000000LL);
+        if (beat != last || suspended || stage == ST_KEYBOARD) { last = beat; still = 0; reported = 0; continue; }   /* HOME menu, sleep and the keyboard stop the loop on purpose */
+        if (++still >= 5 && !reported) {
+            reported = 1;
+            FILE *f = fopen("sdmc:/3ds/slc/freeze.txt", "a");
+            if (f) {
+                int s0 = stage; if (s0 < 0 || s0 > ST_IDLE) s0 = 0;
+                fprintf(f, "Main loop stopped for 5 s while %s, on page %s (frame %llu)\n", STAGE_NAMES[s0], core_last_page(), (unsigned long long)beat);
+                fclose(f);
+            }
+        }
+    }
+}
+
 static aptHookCookie hook;
 static volatile int force_draw = 0;   /* redraw for a while after the HOME menu, sleep or the keyboard */
 static void apt_cb(APT_HookType t, void *p) {
     (void)p;
-    if (t == APTHOOK_ONSUSPEND || t == APTHOOK_ONSLEEP) core_set_paused(1);
-    else if (t == APTHOOK_ONRESTORE || t == APTHOOK_ONWAKEUP) { core_set_paused(0); force_draw = 30; }
+    if (t == APTHOOK_ONSUSPEND || t == APTHOOK_ONSLEEP) { core_set_paused(1); suspended = 1; }
+    else if (t == APTHOOK_ONRESTORE || t == APTHOOK_ONWAKEUP) { core_set_paused(0); force_draw = 30; suspended = 0; }
 }
 
 /* ------------------------------------------------------------------ main loop */
@@ -255,6 +281,8 @@ int main(void) {
     tgt[1] = C2D_CreateScreenTarget(GFX_BOTTOM, GFX_LEFT);
     romfsInit();
     mkdir("sdmc:/3ds", 0777); mkdir("sdmc:/3ds/slc", 0777);
+    /* keep the previous session's log (it shows what happened before a freeze or crash) */
+    remove("sdmc:/3ds/slc/log-prev.txt"); rename("sdmc:/3ds/slc/log.txt", "sdmc:/3ds/slc/log-prev.txt");
     log_file = fopen("sdmc:/3ds/slc/log.txt", "w");
     HIDUSER_EnableAccelerometer();
     aptHook(&hook, apt_cb, NULL);
@@ -268,11 +296,14 @@ int main(void) {
     (void)ballast_heap; (void)ballast_linear;
     const char *scripts[1] = { "game.js" };
     int ok = core_init(scripts, 1, 1, low, is_new);
-    double last = plat_time();
-    int touching = 0; touchPosition lastTouch = { 0, 0 };
+    wd_thread = threadCreate(watchdog, NULL, 8 * 1024, 0x19, -2, false);
+    double last = plat_time(), last_busy = last;
+    int touching = 0, idle = 0, speed = !low; touchPosition lastTouch = { 0, 0 };
     while (ok && core_running && aptMainLoop()) {
+        beat++; stage = ST_INPUT;
         hidScanInput();
         u32 down = hidKeysDown(), up = hidKeysUp(), held = hidKeysHeld();
+        int input = (down | up) != 0 || (held & KEY_TOUCH) || touching;
         for (size_t i = 0; i < sizeof KEYS / sizeof KEYS[0]; i++) {
             if (down & KEYS[i].key) core_button(KEYS[i].name, 1);
             if (up & KEYS[i].key) core_button(KEYS[i].name, 0);
@@ -284,7 +315,7 @@ int main(void) {
             lastTouch = tp;
         } else if (touching) { touching = 0; core_touch(2, 0, lastTouch.px, lastTouch.py); }
         if (ime_pending) {
-            ime_pending = 0;
+            ime_pending = 0; stage = ST_KEYBOARD;
             SwkbdState kb; char out[64] = { 0 };
             swkbdInit(&kb, SWKBD_TYPE_WESTERN, 2, 16);
             swkbdSetInitialText(&kb, ime_initial);
@@ -295,19 +326,33 @@ int main(void) {
             last = plat_time(); force_draw = 30;
         }
         circlePosition cp, cs; hidCircleRead(&cp); hidCstickRead(&cs);
-        double now = plat_time(), dt = now - last; last = now;
+        if (abs(cp.dx) > 40 || abs(cp.dy) > 40 || abs(cs.dx) > 40 || abs(cs.dy) > 40) input = 1;
+        double now = plat_time();
+        /* battery: the New 3DS's fast mode only while something happens, and the game logic at
+         * half rate while nothing does */
+        if (input) last_busy = now;
+        if (!low) { int want = now - last_busy < 2.5; if (want != speed) { speed = want; osSetSpeedupEnable(want); } }
+        if (idle >= 2 && !input && force_draw <= 0 && (idle & 1)) { idle++; stage = ST_IDLE; C3D_FrameSync(); continue; }
+        double dt = now - last; last = now;
         if (dt > 0.1) dt = 0.1;
+        stage = ST_TICK;
         int need = core_tick(dt, axis(cp.dx), -axis(cp.dy), axis(cs.dx), -axis(cs.dy));
         if (force_draw > 0) { force_draw--; need = 1; }
-        if (!need) { gspWaitForVBlank(); continue; }   /* nothing moved: the screens keep their picture */
+        if (!need) { idle++; stage = ST_IDLE; C3D_FrameSync(); continue; }   /* nothing moved: the screens keep their picture */
+        idle = 0; last_busy = now;
+        stage = ST_FRAMEBEGIN;
         C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
         free_pending();
         C2D_TargetClear(tgt[0], C2D_Color32(0, 0, 0, 255));
         C2D_TargetClear(tgt[1], C2D_Color32(0, 0, 0, 255));
         gfx_target(0);
+        stage = ST_DRAW;
         core_draw();
+        stage = ST_FRAMEEND;
         C3D_FrameEnd(0);
     }
+    wd_run = 0;
+    if (wd_thread) { threadJoin(wd_thread, 2000000000LL); threadFree(wd_thread); }
     audio_exit();
     core_shutdown();
     C3D_FrameBegin(C3D_FRAME_SYNCDRAW); free_pending(); C3D_FrameEnd(0);

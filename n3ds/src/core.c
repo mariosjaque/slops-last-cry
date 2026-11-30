@@ -356,7 +356,13 @@ static unsigned char alpha8(double a) { return (unsigned char)(a <= 0 ? 0 : a >=
 #define A(i) (i < argc ? argv[i] : JS_UNDEFINED)
 #define UNUSED (void)this_val; (void)argc; (void)argv
 
-FN(h_log) { UNUSED; const char *s = JS_ToCString(c, A(0)); if (s) { plat_log(s); JS_FreeCString(c, s); } return JS_UNDEFINED; }
+static char last_page[48] = "";
+const char *core_last_page(void) { return last_page; }
+FN(h_log) {
+    UNUSED; const char *s = JS_ToCString(c, A(0));
+    if (s) { if (!strncmp(s, "page ", 5)) snprintf(last_page, sizeof last_page, "%s", s + 5); plat_log(s); JS_FreeCString(c, s); }
+    return JS_UNDEFINED;
+}
 FN(h_time) { UNUSED; return JS_NewFloat64(c, plat_time()); }
 FN(h_now) { UNUSED; return JS_NewFloat64(c, (double)time(NULL) * 1000.0); }
 FN(h_read) {
